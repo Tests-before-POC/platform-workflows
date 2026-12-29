@@ -1,0 +1,41 @@
+name: registry-login
+description: Log in to the artifact registry. Cloudsmith through OIDC when an organisation is given, GitHub Container Registry otherwise.
+inputs:
+  cloudsmith-org:
+    description: Cloudsmith organisation slug, empty = use GHCR
+    default: ""
+  cloudsmith-service:
+    description: Cloudsmith service account slug used for OIDC
+    default: ""
+  github-token:
+    description: Token for GHCR
+    required: true
+outputs:
+  base:
+    description: Registry prefix, for example docker.cloudsmith.io/my-org
+    value: ${{ steps.base.outputs.base }}
+runs:
+  using: composite
+  steps:
+    - uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
+      with:
+        version: v0.22.1
+    - if: inputs.cloudsmith-org != ''
+      uses: cloudsmith-io/cloudsmith-cli-action@588ab68e633b5d891e63f9135ec265c053f2fedf # v3.5.1
+      with:
+        oidc-namespace: ${{ inputs.cloudsmith-org }}
+        oidc-service-slug: ${{ inputs.cloudsmith-service }}
+        export-auth-token: "true"
+    - id: base
+      shell: bash
+      env:
+        ORG: ${{ inputs.cloudsmith-org }}
+        GH_TOKEN_FOR_GHCR: ${{ inputs.github-token }}
+      run: |
+        if [ -n "$ORG" ]; then
+          echo "$CLOUDSMITH_API_KEY" | docker login docker.cloudsmith.io -u "$CLOUDSMITH_USERNAME" --password-stdin
+          echo "base=docker.cloudsmith.io/${ORG,,}" >> "$GITHUB_OUTPUT"
+        else
+          echo "$GH_TOKEN_FOR_GHCR" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          echo "base=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+        fi

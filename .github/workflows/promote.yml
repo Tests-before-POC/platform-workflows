@@ -1,0 +1,106 @@
+# Promote one digest to the next stage and open the GitOps pull request. Never rebuilds.
+name: promote
+on:
+  workflow_call:
+    inputs:
+      image-name: { type: string, required: true }
+      repo-prefix: { type: string, required: true }
+      from-stage: { type: string, required: true, description: "dev | staging" }
+      to-stage: { type: string, required: true, description: "dev | staging | prod" }
+      target-env: { type: string, required: true, description: "test | uat | prod" }
+      commit: { type: string, required: true, description: Commit the artifact was built from }
+      config-repo: { type: string, required: true, description: Config repository name in the same organisation }
+      auto-merge: { type: boolean, default: false }
+    secrets:
+      PROMOTER_PRIVATE_KEY: { required: true }
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ${{ inputs.target-env }} # required reviewers are set on "prod"
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: read
+    outputs:
+      repository: ${{ steps.copy.outputs.repository }}
+      digest: ${{ steps.copy.outputs.digest }}
+    steps:
+      - id: login
+        uses: Tests-before-POC/platform-workflows/.github/actions/registry-login@v1
+        with:
+          cloudsmith-org: ${{ vars.CLOUDSMITH_ORG }}
+          cloudsmith-service: ${{ vars.CLOUDSMITH_SVC_PROMOTER }}
+          github-token: ${{ github.token }}
+      - name: Verify provenance, then copy the same digest
+        id: copy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ steps.login.outputs.base }}/${{ inputs.repo-prefix }}
+          NAME: ${{ inputs.image-name }}
+          FROM: ${{ inputs.from-stage }}
+          TO: ${{ inputs.to-stage }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          SRC="$PREFIX-$FROM/$NAME"; DST="$PREFIX-$TO/$NAME"
+          DIGEST=$(crane digest "$SRC:sha-$COMMIT")
+          gh attestation verify "oci://$SRC@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY_OWNER/platform-workflows/.github/workflows/java-maven.yml" \
+            --source-digest "$COMMIT"
+          if [ "$SRC" != "$DST" ]; then
+            crane copy "$SRC@$DIGEST" "$DST:sha-$COMMIT"
+            [ "$(crane digest "$DST:sha-$COMMIT")" = "$DIGEST" ] || { echo "::error::Digest changed during copy"; exit 1; }
+          fi
+          echo "repository=$DST" >> "$GITHUB_OUTPUT"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+  handover:
+    needs: promote
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.PROMOTER_CLIENT_ID }}
+          private-key: ${{ secrets.PROMOTER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.config-repo }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/${{ inputs.config-repo }}
+          ref: main
+          token: ${{ steps.app.outputs.token }}
+      - name: Open the promotion pull request
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ENVIRONMENT: ${{ inputs.target-env }}
+          IMAGE_REPOSITORY: ${{ needs.promote.outputs.repository }}
+          DIGEST: ${{ needs.promote.outputs.digest }}
+          COMMIT: ${{ inputs.commit }}
+          AUTO: ${{ inputs.auto-merge }}
+        run: |
+          FILE="envs/$ENVIRONMENT/image.yaml"; BRANCH="promote/$ENVIRONMENT-${COMMIT::7}"
+          APP_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          OLD=$(sed -n 's/^  commit: //p' "$FILE" 2>/dev/null || true)
+          printf 'image:\n  repository: %s\n  digest: %s\n  commit: %s\n' "$IMAGE_REPOSITORY" "$DIGEST" "$COMMIT" > "$FILE"
+          git add "$FILE"
+          if git diff --cached --quiet; then echo "Already on $DIGEST" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          git config user.name "promoter"; git config user.email "promoter@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -qm "Promote ${COMMIT::7} to $ENVIRONMENT"
+          git push --force origin "$BRANCH"
+          CHANGES="first deployment to this environment"
+          [ -n "$OLD" ] && CHANGES="$APP_URL/compare/$OLD...$COMMIT"
+          printf '%s\n' "| Evidence | |" "|---|---|" "| Digest | \`$DIGEST\` |" "| Repository | \`$IMAGE_REPOSITORY\` |" \
+            "| Changes | $CHANGES |" "| Attestations | $APP_URL/attestations |" \
+            "| Pipeline run | $APP_URL/actions/runs/$GITHUB_RUN_ID |" > body.md
+          URL=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // empty')
+          [ -n "$URL" ] || URL=$(gh pr create --base main --head "$BRANCH" --title "Promote ${COMMIT::7} to $ENVIRONMENT" --body-file body.md)
+          if [ "$AUTO" = true ]; then gh pr merge "$URL" --squash --auto --delete-branch; fi
+          echo "$URL" >> "$GITHUB_STEP_SUMMARY"
