@@ -1,6 +1,7 @@
 """Checks a configuration repository. Usage: check.py <allowed registry> <folder with the standard chart>
 
-platform.json in the repository says which images it may use: {"images": "ideas-container", "source": "demo-ideas-app"}
+A repository belongs to a team and has one folder per application. Older repositories hold one application, without a folder.
+platform.json of an application says which images it may use: {"images": "ideas-container", "source": "demo-ideas-app"}
 """
 import filecmp
 import json
@@ -39,21 +40,48 @@ def same_folder(a, b):
         and all(same_folder(pathlib.Path(a, d), pathlib.Path(b, d)) for d in c.common_dirs)
 
 
-def ran_on_main(env, digest):
-    return bool(digest) and digest in run("git", "log", "origin/main", "-p", "--format=", "--", f"envs/{env}/image.yaml")
+def ran_on_main(folder):
+    return lambda env, digest: bool(digest) and digest in run(
+        "git", "log", "origin/main", "-p", "--format=", "--", (folder / "envs" / env / "image.yaml").as_posix())
+
+
+def applications(changed):
+    """Only the changed applications, so a problem in one never blocks a fix of another. A common file concerns all."""
+    root = pathlib.Path(".")
+    if (root / "platform.json").exists():
+        return [root]
+    folders = sorted(p.parent for p in root.glob("*/platform.json"))
+    names = {f.name for f in folders}
+    parts = [pathlib.PurePosixPath(c).parts for c in changed]
+    if any(len(p) > 1 and p[0] not in names and p[0] != ".github" for p in parts):
+        return folders
+    return [f for f in folders if f.name in {p[0] for p in parts}]
+
+
+def check_application(folder, registry):
+    errors = []
+    prefix = f"{registry}/{json.loads((folder / 'platform.json').read_text())['images']}"
+    base = folder / "base/values.yaml"
+    if folder.name and yaml.safe_load(base.read_text())["application"] != folder.name:
+        errors.append("base/values.yaml: application must be the same as the name of the folder")
+    for file in sorted((folder / "envs").glob("*/image.yaml")):
+        env = file.parent.name
+        errors += [f"{env}: {e}" for e in check_images(env, yaml.safe_load(file.read_text())["images"], prefix, ran_on_main(folder))]
+        try:
+            run("helm", "template", "x", "chart", "-f", str(base), "-f", str(folder / "envs" / env / "values.yaml"), "-f", str(file))
+        except subprocess.CalledProcessError as e:
+            errors.append(f"{env}: the chart cannot be rendered: {' '.join(e.stderr.split())[:300]}")
+    return errors
 
 
 def main(registry, standard):
     errors = []
     if not same_folder("chart", standard):
         errors.append("chart/ differs from the platform standard, copy it again from platform-workflows")
-    prefix = f"{registry}/{json.loads(pathlib.Path('platform.json').read_text())['images']}"
-    for file in sorted(pathlib.Path("envs").glob("*/image.yaml")):
-        env = file.parent.name
-        found = check_images(env, yaml.safe_load(file.read_text())["images"], prefix, ran_on_main)
-        run("helm", "template", "x", "chart", "-f", "base/values.yaml", "-f", f"envs/{env}/values.yaml", "-f", str(file))
-        print(f"{env}: {'OK' if not found else 'FAILED'}")
-        errors += [f"{env}: {e}" for e in found]
+    for folder in applications(run("git", "diff", "--name-only", "origin/main...HEAD").split()):
+        found = check_application(folder, registry)
+        print(f"{folder.name or 'application'}: {'OK' if not found else 'FAILED'}")
+        errors += [f"{folder.name} {e}".strip() for e in found]
     for e in errors:
         print(f"::error::{e}")
     return bool(errors)

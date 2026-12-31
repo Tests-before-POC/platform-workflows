@@ -22,7 +22,7 @@ jobs:
         with: { persist-credentials: false }
       - id: read
         run: |
-          jq -e '(.images | test("^[a-z0-9-]+$")) and (.services | length > 0) and all(.services[];
+          jq -e '(.images | test("^[a-z0-9-]+$")) and ((.folder // "x") | test("^[a-z0-9-]+$")) and (.services | length > 0) and all(.services[];
             (.name | test("^[a-z0-9-]+$")) and (.path | test("^[A-Za-z0-9._/-]+$")) and (.type | IN("java", "node")))' services.json > /dev/null \
             || { echo "::error::services.json is not correct"; exit 1; }
           {
@@ -78,7 +78,7 @@ jobs:
           node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/TEST-node.xml
       - if: always()
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: Tests-before-POC/platform-workflows, ref: v2, path: .platform, persist-credentials: false }
+        with: { repository: Tests-before-POC/platform-workflows, ref: v3, path: .platform, persist-credentials: false }
       - name: Show the results on the run page
         if: always()
         shell: bash

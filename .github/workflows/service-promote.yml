@@ -25,6 +25,7 @@ jobs:
     outputs:
       images: ${{ steps.copy.outputs.images }}
       config: ${{ steps.copy.outputs.config }}
+      folder: ${{ steps.copy.outputs.folder }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { ref: "${{ inputs.commit }}", persist-credentials: false }
@@ -62,6 +63,7 @@ jobs:
           done
           echo "images=$LIST" >> "$GITHUB_OUTPUT"
           echo "config=$(jq -r .config services.json)" >> "$GITHUB_OUTPUT"
+          echo "folder=$(jq -r '.folder // ""' services.json)" >> "$GITHUB_OUTPUT"
 
   handover:
     needs: promote
@@ -85,19 +87,21 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           ENVIRONMENT: ${{ inputs.target-env }}
           IMAGES: ${{ needs.promote.outputs.images }}
+          FOLDER: ${{ needs.promote.outputs.folder }}
           COMMIT: ${{ inputs.commit }}
           AUTO: ${{ inputs.auto-merge }}
         run: |
-          FILE="envs/$ENVIRONMENT/image.yaml"; BRANCH="promote/$ENVIRONMENT-${COMMIT::7}"
+          ENV_DIR="${FOLDER:+$FOLDER/}envs/$ENVIRONMENT"; FILE="$ENV_DIR/image.yaml"
+          BRANCH="promote/${FOLDER:+$FOLDER-}$ENVIRONMENT-${COMMIT::7}"; TITLE="Promote ${FOLDER:+$FOLDER }${COMMIT::7} to $ENVIRONMENT"
           APP_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           OLD=$(sed -n 's/^commit: //p' "$FILE" 2>/dev/null || true)
-          [ -f "envs/$ENVIRONMENT/values.yaml" ] || { echo "::error::$ENVIRONMENT is not configured in the configuration repository"; exit 1; }
+          [ -f "$ENV_DIR/values.yaml" ] || { echo "::error::$ENVIRONMENT is not configured in the configuration repository"; exit 1; }
           { echo "commit: $COMMIT"; echo "images:"; jq -r 'to_entries[] | "  \(.key): \(.value)"' <<< "$IMAGES"; } > "$FILE"
           git add "$FILE"
           if git diff --cached --quiet; then echo "$ENVIRONMENT already has this version" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
           git config user.name "promoter"; git config user.email "promoter@users.noreply.github.com"
           git switch -c "$BRANCH"
-          git commit -qm "Promote ${COMMIT::7} to $ENVIRONMENT"
+          git commit -qm "$TITLE"
           git push --force origin "$BRANCH"
           CHANGES="first deployment to this environment"
           [ -n "$OLD" ] && CHANGES="$APP_URL/compare/$OLD...$COMMIT"
@@ -105,6 +109,6 @@ jobs:
             "| Pipeline run | $APP_URL/actions/runs/$GITHUB_RUN_ID |" > body.md
           jq -r 'to_entries[] | "| \(.key) | `\(.value | split("@")[1])` |"' <<< "$IMAGES" >> body.md
           URL=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // empty')
-          [ -n "$URL" ] || URL=$(gh pr create --base main --head "$BRANCH" --title "Promote ${COMMIT::7} to $ENVIRONMENT" --body-file body.md)
+          [ -n "$URL" ] || URL=$(gh pr create --base main --head "$BRANCH" --title "$TITLE" --body-file body.md)
           if [ "$AUTO" = true ]; then gh pr merge "$URL" --squash --auto --delete-branch; fi
           echo "$URL" >> "$GITHUB_STEP_SUMMARY"
