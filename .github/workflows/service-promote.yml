@@ -1,0 +1,110 @@
+# Moves the tested images of all services to the next stage and opens the pull request in the configuration repository. Never rebuilds.
+name: service-promote
+on:
+  workflow_call:
+    inputs:
+      target-env: { type: string, required: true, description: "test | uat | prod" }
+      commit: { type: string, required: true, description: Commit the images were built from }
+      auto-merge: { type: boolean, default: false }
+    secrets:
+      PROMOTER_PRIVATE_KEY: { required: true }
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ${{ inputs.target-env }} # required reviewers are set on "prod"
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: read
+    outputs:
+      images: ${{ steps.copy.outputs.images }}
+      config: ${{ steps.copy.outputs.config }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ inputs.commit }}", persist-credentials: false }
+      - id: login
+        uses: Tests-before-POC/platform-workflows/.github/actions/registry-login@v1
+        with:
+          cloudsmith-org: ${{ vars.CLOUDSMITH_ORG }}
+          cloudsmith-service: ${{ vars.CLOUDSMITH_SVC_PROMOTER }}
+          github-token: ${{ github.token }}
+      - name: Verify the signature of every image, then copy exactly the same image
+        id: copy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.login.outputs.base }}
+          ENVIRONMENT: ${{ inputs.target-env }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          case "$ENVIRONMENT" in
+            test) FROM=dev; TO=dev ;;
+            uat) FROM=dev; TO=staging ;;
+            prod) FROM=staging; TO=prod ;;
+            *) echo "::error::Unknown environment"; exit 1 ;;
+          esac
+          PREFIX=$BASE/$(jq -r .images services.json); LIST='{}'
+          for NAME in $(jq -r '.services[].name' services.json); do
+            SRC="$PREFIX-$FROM/$NAME"; DST="$PREFIX-$TO/$NAME"
+            DIGEST=$(crane digest "$SRC:sha-$COMMIT")
+            gh attestation verify "oci://$SRC@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+              --signer-repo "$GITHUB_REPOSITORY_OWNER/platform-workflows" --source-digest "$COMMIT"
+            if [ "$SRC" != "$DST" ]; then
+              crane copy "$SRC@$DIGEST" "$DST:sha-$COMMIT"
+              [ "$(crane digest "$DST:sha-$COMMIT")" = "$DIGEST" ] || { echo "::error::Digest changed during copy"; exit 1; }
+            fi
+            LIST=$(jq -c --arg n "$NAME" --arg i "$DST@$DIGEST" '. + {($n): $i}' <<< "$LIST")
+          done
+          echo "images=$LIST" >> "$GITHUB_OUTPUT"
+          echo "config=$(jq -r .config services.json)" >> "$GITHUB_OUTPUT"
+
+  handover:
+    needs: promote
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.PROMOTER_CLIENT_ID }}
+          private-key: ${{ secrets.PROMOTER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.promote.outputs.config }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/${{ needs.promote.outputs.config }}
+          ref: main
+          token: ${{ steps.app.outputs.token }}
+      - name: Open the promotion pull request
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          ENVIRONMENT: ${{ inputs.target-env }}
+          IMAGES: ${{ needs.promote.outputs.images }}
+          COMMIT: ${{ inputs.commit }}
+          AUTO: ${{ inputs.auto-merge }}
+        run: |
+          FILE="envs/$ENVIRONMENT/image.yaml"; BRANCH="promote/$ENVIRONMENT-${COMMIT::7}"
+          APP_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          OLD=$(sed -n 's/^commit: //p' "$FILE" 2>/dev/null || true)
+          [ -f "envs/$ENVIRONMENT/values.yaml" ] || { echo "::error::$ENVIRONMENT is not configured in the configuration repository"; exit 1; }
+          { echo "commit: $COMMIT"; echo "images:"; jq -r 'to_entries[] | "  \(.key): \(.value)"' <<< "$IMAGES"; } > "$FILE"
+          git add "$FILE"
+          if git diff --cached --quiet; then echo "$ENVIRONMENT already has this version" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          git config user.name "promoter"; git config user.email "promoter@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -qm "Promote ${COMMIT::7} to $ENVIRONMENT"
+          git push --force origin "$BRANCH"
+          CHANGES="first deployment to this environment"
+          [ -n "$OLD" ] && CHANGES="$APP_URL/compare/$OLD...$COMMIT"
+          printf '%s\n' "| Evidence | |" "|---|---|" "| Changes | $CHANGES |" "| Attestations | $APP_URL/attestations |" \
+            "| Pipeline run | $APP_URL/actions/runs/$GITHUB_RUN_ID |" > body.md
+          jq -r 'to_entries[] | "| \(.key) | `\(.value | split("@")[1])` |"' <<< "$IMAGES" >> body.md
+          URL=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // empty')
+          [ -n "$URL" ] || URL=$(gh pr create --base main --head "$BRANCH" --title "Promote ${COMMIT::7} to $ENVIRONMENT" --body-file body.md)
+          if [ "$AUTO" = true ]; then gh pr merge "$URL" --squash --auto --delete-branch; fi
+          echo "$URL" >> "$GITHUB_STEP_SUMMARY"

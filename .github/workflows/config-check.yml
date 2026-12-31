@@ -1,0 +1,45 @@
+# Standard check of a configuration repository: only approved images, in the right order, on the standard chart.
+name: config-check
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: Tests-before-POC/platform-workflows, ref: v2, path: .platform, persist-credentials: false }
+      - id: login
+        uses: Tests-before-POC/platform-workflows/.github/actions/registry-login@v1
+        with:
+          cloudsmith-org: ${{ vars.CLOUDSMITH_ORG }}
+          cloudsmith-service: ${{ vars.CLOUDSMITH_SVC_READER }}
+          github-token: ${{ github.token }}
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with: { version: v3.22.2 }
+      - run: pip install --quiet pyyaml==6.0.3
+      - name: Rules
+        env: { BASE: "${{ steps.login.outputs.base }}" }
+        run: python .platform/policy/check.py "$BASE" .platform/chart
+      - name: Signature of every changed image
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          SOURCE=$(jq -r .source platform.json)
+          for f in $(git diff --name-only --diff-filter=AM origin/main...HEAD -- 'envs/*/image.yaml'); do
+            COMMIT=$(sed -n 's/^commit: //p' "$f")
+            for i in $(sed -n 's/^  [a-z0-9-]*: //p' "$f"); do
+              echo "== $f $i"
+              gh attestation verify "oci://$i" --repo "$GITHUB_REPOSITORY_OWNER/$SOURCE" \
+                --signer-repo "$GITHUB_REPOSITORY_OWNER/platform-workflows" --source-digest "$COMMIT"
+            done
+          done

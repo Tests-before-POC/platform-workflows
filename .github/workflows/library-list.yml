@@ -1,0 +1,36 @@
+# Sends the full list of Java libraries (also the indirect ones) to GitHub, so Dependabot can compare it with known vulnerabilities.
+name: library-list
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      java: ${{ steps.read.outputs.java }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: read
+        run: echo "java=$(jq -c '[.services[] | select(.type == "java")]' services.json)" >> "$GITHUB_OUTPUT"
+  submit:
+    needs: plan
+    if: needs.plan.outputs.java != '[]'
+    name: submit (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # required by the dependency submission API
+    strategy:
+      matrix: { include: "${{ fromJSON(needs.plan.outputs.java) }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: { distribution: temurin, java-version: "21", cache: maven }
+      - uses: advanced-security/maven-dependency-submission-action@a64327a7329c9939cf675e458452febe1894a70c # v6.0.1
+        with: { directory: "${{ matrix.path }}", correlator: "library-list-${{ matrix.name }}" }
