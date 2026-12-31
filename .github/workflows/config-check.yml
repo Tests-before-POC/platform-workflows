@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0, persist-credentials: false }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: Tests-before-POC/platform-workflows, ref: v2, path: .platform, persist-credentials: false }
+        with: { repository: Tests-before-POC/platform-workflows, ref: v3, path: .platform, persist-credentials: false }
       - id: login
         uses: Tests-before-POC/platform-workflows/.github/actions/registry-login@v1
         with:
@@ -34,8 +34,8 @@ jobs:
       - name: Signature of every changed image
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          SOURCE=$(jq -r .source platform.json)
-          for f in $(git diff --name-only --diff-filter=AM origin/main...HEAD -- 'envs/*/image.yaml'); do
+          for f in $(git diff --name-only --diff-filter=AM origin/main...HEAD -- 'envs/*/image.yaml' '*/envs/*/image.yaml'); do
+            SOURCE=$(jq -r .source "${f%envs/*}platform.json")
             COMMIT=$(sed -n 's/^commit: //p' "$f")
             for i in $(sed -n 's/^  [a-z0-9-]*: //p' "$f"); do
               echo "== $f $i"
