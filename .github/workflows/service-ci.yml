@@ -1,0 +1,232 @@
+# Standard for every application: test, analyse, build once, scan, sign, publish.
+# The team only describes its services in services.json, everything else is decided here.
+name: service-ci
+on:
+  workflow_call:
+    inputs:
+      publish: { type: boolean, default: false }
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      images: ${{ steps.read.outputs.images }}
+      services: ${{ steps.read.outputs.services }}
+      languages: ${{ steps.read.outputs.languages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: read
+        run: |
+          jq -e '(.images | test("^[a-z0-9-]+$")) and (.services | length > 0) and all(.services[];
+            (.name | test("^[a-z0-9-]+$")) and (.path | test("^[A-Za-z0-9._/-]+$")) and (.type | IN("java", "node")))' services.json > /dev/null \
+            || { echo "::error::services.json is not correct"; exit 1; }
+          {
+            echo "images=$(jq -r .images services.json)"
+            echo "services=$(jq -c .services services.json)"
+            echo "languages=$(jq -c '[.services[].type] | unique | map({java: "java-kotlin", node: "javascript-typescript"}[.]) + ["actions"]' services.json)"
+          } >> "$GITHUB_OUTPUT"
+
+  traceability: # blocks
+    if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Work item key in the PR title, allowed source branch for main
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          HEAD: ${{ github.head_ref }}
+          BASE: ${{ github.base_ref }}
+        run: |
+          if ! [[ "$TITLE" =~ [A-Z][A-Z0-9]+-[0-9]+ ]]; then
+            echo "::error::PR title needs a work item key, for example DEMO-1"; exit 1
+          fi
+          if [ "$BASE" = main ] && ! [[ "$HEAD" =~ ^(release|hotfix)/ ]]; then
+            echo "::error::Only release/* and hotfix/* may be merged into main"; exit 1
+          fi
+
+  test: # blocks
+    needs: plan
+    name: test (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix: { include: "${{ fromJSON(needs.plan.outputs.services) }}" }
+    defaults:
+      run: { working-directory: "${{ matrix.path }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - if: matrix.type == 'java'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with: { distribution: temurin, java-version: "21", cache: maven }
+      - if: matrix.type == 'node'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24", package-manager-cache: false }
+      - name: Java tests, with a real database when the service needs one, and 80% coverage
+        if: matrix.type == 'java'
+        run: mvn -B -ntp verify
+      - name: Node.js tests
+        if: matrix.type == 'node'
+        run: |
+          mkdir -p reports; [ ! -f package-lock.json ] || npm ci
+          node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/TEST-node.xml
+      - if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: Tests-before-POC/platform-workflows, ref: v2, path: .platform, persist-credentials: false }
+      - name: Show the results on the run page
+        if: always()
+        shell: bash
+        env: { NAME: "${{ matrix.name }}" }
+        run: |
+          shopt -s nullglob; FILES=(target/surefire-reports/TEST-*.xml reports/TEST-*.xml)
+          [ ${#FILES[@]} -gt 0 ] || { echo "::error::No test results for $NAME"; exit 1; }
+          python "$GITHUB_WORKSPACE/.platform/scripts/test_summary.py" "$NAME" "${FILES[@]}" >> "$GITHUB_STEP_SUMMARY"
+      - if: matrix.type == 'java'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "jar-${{ matrix.name }}", path: "${{ matrix.path }}/target/app.jar", retention-days: 3, if-no-files-found: error }
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests-${{ matrix.name }}
+          path: |
+            ${{ matrix.path }}/target/surefire-reports
+            ${{ matrix.path }}/target/site/jacoco
+            ${{ matrix.path }}/reports
+          retention-days: 14
+
+  codeql: # mistakes in our own code. The branch rule blocks a merge that adds a serious one
+    needs: plan
+    name: codeql (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix: { language: "${{ fromJSON(needs.plan.outputs.languages) }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with: { languages: "${{ matrix.language }}", build-mode: none }
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with: { category: "/language:${{ matrix.language }}" }
+
+  dependency-review: # blocks: libraries with a known serious vulnerability must not be added
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with: { fail-on-severity: high }
+
+  image: # a critical vulnerability with a ready fix blocks. The signature made here is verified at promotion
+    needs: [plan, test]
+    name: image (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix: { include: "${{ fromJSON(needs.plan.outputs.services) }}" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - if: matrix.type == 'java'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: "jar-${{ matrix.name }}", path: "${{ matrix.path }}/target" }
+      - name: Build image
+        env:
+          NAME: ${{ matrix.name }}
+          DIR: ${{ matrix.path }}
+        run: |
+          docker build --build-arg APP_COMMIT="$GITHUB_SHA" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t "local/$NAME:candidate" "$DIR"
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: local/${{ matrix.name }}:candidate
+          format: spdx-json
+          output-file: sbom.spdx.json
+          artifact-name: sbom-${{ matrix.name }}.spdx.json
+          upload-release-assets: false
+      - uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          sbom: sbom.spdx.json
+          output-format: table
+          severity-cutoff: critical
+          only-fixed: true
+          fail-build: true
+      - if: inputs.publish
+        id: login
+        uses: Tests-before-POC/platform-workflows/.github/actions/registry-login@v1
+        with:
+          cloudsmith-org: ${{ vars.CLOUDSMITH_ORG }}
+          cloudsmith-service: ${{ vars.CLOUDSMITH_SVC_CI }}
+          github-token: ${{ github.token }}
+      - name: Publish release candidate to -dev, once per commit
+        if: inputs.publish
+        id: publish
+        env:
+          IMAGE: ${{ steps.login.outputs.base }}/${{ needs.plan.outputs.images }}-dev/${{ matrix.name }}
+          NAME: ${{ matrix.name }}
+        run: |
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          if DIGEST=$(crane digest "$IMAGE:sha-$GITHUB_SHA" 2>/dev/null); then
+            echo "Commit already published as $DIGEST, not publishing again" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            docker tag "local/$NAME:candidate" "$IMAGE:rc-$GITHUB_RUN_NUMBER"
+            docker push "$IMAGE:rc-$GITHUB_RUN_NUMBER"
+            DIGEST=$(crane digest "$IMAGE:rc-$GITHUB_RUN_NUMBER")
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+      - if: steps.publish.outputs.new == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.publish.outputs.image }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          create-storage-record: false
+      - if: steps.publish.outputs.new == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.publish.outputs.image }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          create-storage-record: false
+      - name: Mark the commit as published (last step, so the tag means "attested")
+        if: steps.publish.outputs.new == 'true'
+        env:
+          IMAGE: ${{ steps.publish.outputs.image }}
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          crane tag "$IMAGE@$DIGEST" "sha-$GITHUB_SHA"
+          echo "Published \`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
+
+  gate: # The only check name the rulesets need to know
+    if: always()
+    needs: [plan, traceability, test, codeql, dependency-review, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Results: $RESULTS"
+          case " $RESULTS " in *" failure "*|*" cancelled "*) exit 1;; esac
